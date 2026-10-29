@@ -330,7 +330,59 @@ def daily_star_card_age(anchor) -> Optional[int]:
     return None
 
 
+def daily_star_card_published(anchor) -> Optional[datetime]:
+    card = anchor.find_parent(class_="card") or anchor.find_parent(class_="views-row") or anchor.find_parent(class_="story-card")
+    if card is None:
+        return None
+    # Never walk into a section containing other headlines: their dates are unrelated.
+    own_links = {
+        item.get("href") for item in card.select("h1 a[href], h2 a[href], h3 a[href], h4 a[href], h5 a[href], h6 a[href]")
+    }
+    if len(own_links) != 1:
+        return None
+    for tag in card.select("time[datetime]"):
+        if tag.find_parent(class_="card") not in (None, card):
+            continue
+        published = parse_site_datetime(tag.get("datetime", ""))
+        if published is not None:
+            return published
+    return None
+
+
+def daily_star_article_published(soup: BeautifulSoup, listing_published: Optional[datetime] = None) -> Optional[datetime]:
+    for tag in soup.select('meta[property="article:published_time"][content], meta[itemprop="datePublished"][content]'):
+        published = parse_site_datetime(tag.get("content", ""))
+        if published:
+            return published
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            nodes = json_ld_nodes(json.loads(script.get_text()))
+        except (ValueError, TypeError):
+            continue
+        for node in nodes:
+            if json_ld_has_type(node, "NewsArticle") or json_ld_has_type(node, "Article"):
+                published = parse_site_datetime(node.get("datePublished", ""))
+                if published:
+                    return published
+    block = soup.select_one(".block-article-meta-block")
+    if block:
+        match = re.search(r"Published\s*:\s*(\d{1,2} [A-Za-z]+ \d{4})(?:,?\s+(\d{1,2}:\d{2}))?", block.get_text(" ", strip=True))
+        if match:
+            value = match.group(1) + " " + (match.group(2) or "00:00")
+            try:
+                published = datetime.strptime(value, "%d %B %Y %H:%M").replace(tzinfo=DHAKA)
+                if not match.group(2) and listing_published and listing_published.date() == published.date():
+                    return listing_published
+                return published
+            except ValueError:
+                pass
+    return None
+
+
 def daily_star_listing_cards(soup: BeautifulSoup):
+    cards = soup.select(".card, .story-card")
+    if cards:
+        return cards
     cards = soup.select(".views-row")
     if cards:
         return cards
@@ -355,10 +407,8 @@ def extract_daily_star_article(
     snippet = body_snippet(soup, ".node-content p, article p, .field--name-body p")
 
     meta_block = soup.select_one(".block-article-meta-block")
-    meta_text = meta_block.get_text(" ", strip=True) if meta_block else ""
-    age_minutes = parse_relative_minutes(meta_text)
-    published = dhaka_now() - timedelta(minutes=age_minutes) if age_minutes is not None else fallback_published
-    if published < cutoff:
+    published = daily_star_article_published(soup, fallback_published) or fallback_published
+    if published is None or not cutoff <= published <= dhaka_now():
         return None
 
     category = daily_star_category_from_link(link)
@@ -374,6 +424,7 @@ def extract_daily_star_article(
         "Link": link,
         "PublishedTime": published.isoformat(),
         "Publisher": "The Daily Star",
+        "PublicationTimeSource": "tds-absolute-v1",
         "Category": category,
         "Summary": summary,
         "BodySnippet": snippet or summary,
@@ -409,12 +460,10 @@ def scrape_daily_star(cutoff: datetime, article_cache: Optional[Dict[str, Dict[s
                 if link in seen or not re.search(r"[-/]\d{5,}$", urlparse(link).path):
                     continue
 
-                age_minutes = daily_star_card_age(anchor)
-                if age_minutes is None:
+                published = daily_star_card_published(anchor)
+                if published is None:
                     continue
-
-                published = now - timedelta(minutes=age_minutes)
-                if published < cutoff:
+                if not cutoff <= published <= now:
                     continue
 
                 seen.add(link)
@@ -427,7 +476,8 @@ def scrape_daily_star(cutoff: datetime, article_cache: Optional[Dict[str, Dict[s
     uncached_candidates = {}
     for link, (headline, published) in candidates.items():
         cached = cached_recent_article(link, cutoff, article_cache)
-        if cached and cached.get("Publisher") == "The Daily Star" and has_match_context(cached):
+        if cached and cached.get("PublicationTimeSource") == "tds-absolute-v1" and has_match_context(cached):
+            cached = {**cached, "PublishedTime": published.isoformat()}
             articles.append(cached)
         else:
             uncached_candidates[link] = (headline, published)
@@ -441,11 +491,11 @@ def scrape_daily_star(cutoff: datetime, article_cache: Optional[Dict[str, Dict[s
             "Link": link,
             "PublishedTime": published.isoformat(),
             "Publisher": "The Daily Star",
+            "PublicationTimeSource": "tds-absolute-v1",
             "Category": daily_star_category_from_link(link),
             "Summary": "",
             "BodySnippet": "",
         }
-    articles.extend(list(listing_articles.values()))
 
     detail_limit = max(0, DAILY_STAR_DETAIL_LIMIT)
     if detail_limit and uncached_candidates:
@@ -459,7 +509,10 @@ def scrape_daily_star(cutoff: datetime, article_cache: Optional[Dict[str, Dict[s
                 article = future.result()
                 if article:
                     listing_articles[article["Link"]] = article
+                else:
+                    listing_articles.pop(futures[future], None)
 
+    articles.extend(list(listing_articles.values()))
     articles.sort(key=lambda item: item["PublishedTime"], reverse=True)
     return articles
 
@@ -1122,8 +1175,9 @@ def scrape_sources(
     source_ids: Optional[List[str]] = None,
     article_cache: Optional[Dict[str, Dict[str, str]]] = None,
     source_status: Optional[Dict] = None,
+    on_source_complete: Optional[Callable] = None,
 ) -> List[Dict[str, str]]:
-    requested_ids = source_ids or list(SOURCE_LOOKUP.keys())
+    requested_ids = source_ids or ["daily_star", *[source_id for source_id in SOURCE_LOOKUP if source_id != "daily_star"]]
     articles: List[Dict[str, str]] = []
     seen = set()
 
@@ -1142,6 +1196,8 @@ def scrape_sources(
             if source_status is not None:
                 source_status[str(publisher)] = {"status": "error", "error": str(exc), "count": 0}
             print(f"Scrape warning: {publisher}: {exc}", file=sys.stderr)
+            if on_source_complete:
+                on_source_complete([], source_status or {})
             continue
 
         if source_status is not None:
@@ -1153,6 +1209,9 @@ def scrape_sources(
                 continue
             seen.add(link)
             articles.append(article)
+
+        if on_source_complete:
+            on_source_complete(source_articles, source_status or {})
 
     articles.sort(key=lambda item: item["PublishedTime"], reverse=True)
     return articles

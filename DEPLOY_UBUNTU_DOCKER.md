@@ -68,6 +68,22 @@ Dashboard:
 
 - `https://wire.automatebd.xyz/`
 
+## Updating the publication-time fix
+
+After the fix has been pushed to the deployment branch, update from the repository folder:
+
+```bash
+git pull --ff-only origin codex/news-only-feed-pages
+docker compose up -d --build app
+docker compose logs --tail=80 app
+```
+
+Keep the existing data volume. On startup, the app automatically drops Daily Star cache
+entries created by the old relative-time parser and fetches verified publication times.
+Other publisher cache entries and newsroom actions remain available. The first refresh
+can take several minutes; inspect `refreshing` and `source_status` in `/api/news?hours=5`.
+Analysis counts and coverage rows use the same active window as the feed.
+
 ## Update
 
 ```bash

@@ -211,8 +211,20 @@ def hours_limit(value: float) -> float:
 
 
 def filter_recent_articles(articles: List[Dict], hours: float) -> List[Dict]:
-    cutoff = dhaka_now() - timedelta(hours=hours_limit(hours))
-    filtered = [article for article in articles if article.get("Publisher") in PUBLISHER_ORDER and parse_time(article["PublishedTime"]) >= cutoff]
+    now = dhaka_now()
+    cutoff = now - timedelta(hours=hours_limit(hours))
+    filtered = []
+    for article in articles:
+        if article.get("Publisher") not in PUBLISHER_ORDER:
+            continue
+        if article.get("Publisher") == "The Daily Star" and article.get("PublicationTimeSource") != "tds-absolute-v1":
+            continue
+        try:
+            published = parse_time(article["PublishedTime"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if cutoff <= published <= now:
+            filtered.append(article)
     filtered.sort(key=lambda item: item["PublishedTime"], reverse=True)
     return filtered
 
@@ -665,6 +677,8 @@ def prune_article_cache(cache: Dict[str, Dict], articles: Optional[List[Dict]] =
     cutoff = dhaka_now() - timedelta(hours=max(WINDOW_HOURS, ARTICLE_CACHE_HOURS))
     pruned = {}
     for link, payload in (cache or {}).items():
+        if payload.get("Publisher") == "The Daily Star" and payload.get("PublicationTimeSource") != "tds-absolute-v1":
+            continue
         try:
             published = parse_time(payload["PublishedTime"])
         except (KeyError, ValueError):
@@ -873,7 +887,17 @@ def analysis_snapshot(hours: float) -> Dict:
         comparison = dict(state.get("comparison") or empty_comparison(status="disabled"))
         actions = dict(state.get("actions") or {})
 
-    coverage_gaps = enrich_articles(comparison.get("coverage_gaps", []), actions, comparison)
+    active_links = {article["Link"] for article in articles}
+    coverage_rows = [row for row in filter_recent_articles(comparison.get("coverage_gaps", []), hours) if row.get("Link") in active_links]
+    coverage_rows = [dict(row) for row in coverage_rows]
+    for row in coverage_rows:
+        if row.get("best_match_link") and row["best_match_link"] not in active_links:
+            row.update(status="Needs Review", best_match_headline="", best_match_link="",
+                       best_match_published_time="", best_match_category="", match_confidence=0,
+                       match_reason="Previous match is outside the active window; awaiting a new comparison.")
+    coverage_gaps = enrich_articles(coverage_rows, actions, comparison)
+    status_counts = Counter(row.get("status") for row in coverage_rows)
+    missed_counts = Counter(row["Publisher"] for row in coverage_rows if row.get("status") != "Covered")
 
     publisher_summaries = []
     for publisher in PUBLISHER_ORDER:
@@ -911,9 +935,14 @@ def analysis_snapshot(hours: float) -> Dict:
         "comparison_status": comparison.get("comparison_status", "disabled"),
         "comparison_error": comparison.get("comparison_error"),
         "coverage_gaps": coverage_gaps,
-        "comparison_summary": comparison.get("comparison_summary", {}),
-        "missed_by_source": comparison.get("missed_by_source", []),
-        "category_pressure": comparison.get("category_pressure", []),
+        "comparison_summary": {
+            "covered": status_counts.get("Covered", 0),
+            "needs_review": status_counts.get("Needs Review", 0),
+            "potential_gap": status_counts.get("Potential Gap", 0),
+            "competitor_total": len(coverage_rows),
+        },
+        "missed_by_source": [{"publisher": publisher, "count": missed_counts[publisher]} for publisher in COMPETITOR_PUBLISHERS if missed_counts[publisher]],
+        "category_pressure": build_category_pressure(articles),
         "architecture_note": comparison.get("architecture_note", empty_comparison()["architecture_note"]),
     }
     return payload
@@ -981,13 +1010,21 @@ def refresh_news() -> None:
         current_article_cache = dict(state.get("article_cache", {}))
         current_cache = dict(state.get("embedding_cache", {}))
         current_match_cache = dict(state.get("match_cache", {}))
-        current_comparison = dict(state.get("comparison") or empty_comparison(status="disabled"))
         previous_articles = list(state["articles"])
 
     try:
         cutoff = dhaka_now() - timedelta(hours=WINDOW_HOURS)
         source_status = {}
-        fetched_articles = scrape_sources(cutoff, article_cache=current_article_cache, source_status=source_status)
+
+        def publish_source(source_articles: List[Dict], statuses: Dict) -> None:
+            # Publish completed sources while slower sources are still being fetched.
+            with state_lock:
+                state["articles"] = prune_articles(dedupe_articles([*state["articles"], *source_articles]))
+                state["source_status"] = dict(statuses)
+                state["last_updated"] = dhaka_now().isoformat()
+
+        fetched_articles = scrape_sources(cutoff, article_cache=current_article_cache, source_status=source_status,
+                                          on_source_complete=publish_source)
         articles = dedupe_articles([
             *current_article_cache.values(), *previous_articles, *fetched_articles
         ])
@@ -999,7 +1036,7 @@ def refresh_news() -> None:
         except Exception as comparison_exc:
             embedding_cache = prune_embedding_cache(current_cache, fresh_articles)
             match_cache = prune_match_cache(current_match_cache)
-            comparison = dict(current_comparison) if current_comparison else empty_comparison(status="error")
+            comparison = empty_comparison(status="error")
             comparison["baseline_publisher"] = BASELINE_PUBLISHER
             comparison["comparison_status"] = "error"
             comparison["comparison_error"] = str(comparison_exc)
