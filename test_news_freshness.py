@@ -6,6 +6,7 @@ from bs4 import BeautifulSoup
 
 import dashboard as dashboard
 import news_scraper as scraper
+import requests
 
 
 class NewsFreshnessTests(unittest.TestCase):
@@ -100,6 +101,42 @@ class NewsFreshnessTests(unittest.TestCase):
         self.assertEqual([row['Link'] for row in result['coverage_gaps']], ['recent'])
         self.assertEqual(result['comparison_summary']['potential_gap'], 1)
         self.assertEqual(result['comparison_summary']['competitor_total'], 1)
+
+
+class TbsFailureTests(unittest.TestCase):
+    def run_sources(self, detail_error=None, pagination_error=None):
+        now = scraper.dhaka_now()
+        good = {'Publisher': 'The Business Standard', 'PublishedTime': now.isoformat(),
+                'Headline': 'Available story', 'Link': 'https://www.tbsnews.net/good-123456'}
+        statuses = {}
+        with patch.object(scraper, 'tbs_latest_candidates', return_value=[('https://www.tbsnews.net/deleted-123455', 1), (good['Link'], 1)]), \
+             patch.object(scraper, 'extract_tbs_article', side_effect=[detail_error, good] if detail_error else [good, good]), \
+             patch.object(scraper, 'tbs_next_page', side_effect=pagination_error, return_value=None):
+            articles = scraper.scrape_sources(now - timedelta(hours=5), ['tbs'], source_status=statuses)
+        self.assertTrue(any(row['Link'] == good['Link'] for row in articles))
+        return statuses['The Business Standard']
+
+    def test_deleted_article_does_not_drop_other_tbs_stories(self):
+        for status_code in (404, 410):
+            response = requests.Response()
+            response.status_code = status_code
+            with self.subTest(status_code=status_code):
+                status = self.run_sources(requests.HTTPError('Gone', response=response))
+                self.assertEqual(status['status'], 'ready')
+
+    def test_timeout_keeps_valid_stories_and_marks_partial(self):
+        status = self.run_sources(requests.Timeout('Timed out'))
+        self.assertEqual(status['status'], 'partial')
+
+    def test_pagination_failure_keeps_previous_page(self):
+        status = self.run_sources(pagination_error=requests.Timeout('Next page unavailable'))
+        self.assertEqual(status['status'], 'partial')
+
+    def test_listing_failure_remains_visible_as_error(self):
+        statuses = {}
+        with patch.object(scraper, 'tbs_latest_candidates', side_effect=requests.Timeout('Listing unavailable')):
+            self.assertEqual(scraper.scrape_sources(scraper.dhaka_now(), ['tbs'], source_status=statuses), [])
+        self.assertEqual(statuses['The Business Standard']['status'], 'error')
 
 
 if __name__ == '__main__':

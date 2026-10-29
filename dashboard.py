@@ -2499,14 +2499,21 @@ PAGE = """
 
       const extra = comparisonBits.length ? ` Comparison: ${comparisonBits.join("; ")}.` : "";
       const unavailable = Object.entries(feed.source_status || {})
-        .filter(([, info]) => info.status === "error" || info.status === "empty")
+        .filter(([, info]) => info.status === "error")
         .map(([publisher]) => publisherLabel(publisher));
-      statusBox.hidden = pageConfig.viewMode !== "analysis" && !feed.error && !unavailable.length;
+      const incomplete = Object.entries(feed.source_status || {})
+        .filter(([, info]) => info.status === "partial")
+        .map(([publisher]) => publisherLabel(publisher));
+      const sourceMessages = [
+        unavailable.length ? `${unavailable.join(", ")} updates temporarily unavailable.` : "",
+        incomplete.length ? `${incomplete.join(", ")} updates incomplete.` : ""
+      ].filter(Boolean);
+      statusBox.hidden = pageConfig.viewMode !== "analysis" && !feed.error && !sourceMessages.length;
       statusBox.className = feed.error ? "status error" : "status";
       statusBox.textContent = feed.error
         ? `Scrape error: ${feed.error}`
-        : unavailable.length
-          ? `No new items fetched from ${unavailable.join(", ")}. Previously fetched items remain within their original time window.`
+        : sourceMessages.length
+          ? `${sourceMessages.join(" ")} Retrying automatically.`
           : `Last updated: ${lastUpdated}. Next scheduled scrape: ${nextRun}.${extra}`;
       refreshBtn.disabled = Boolean(feed.refreshing);
     }

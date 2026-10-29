@@ -608,7 +608,8 @@ def extract_tbs_article(link: str) -> Optional[Dict[str, str]]:
     }
 
 
-def scrape_tbs(cutoff: datetime, max_pages: int = 10, article_cache: Optional[Dict[str, Dict[str, str]]] = None) -> List[Dict[str, str]]:
+def scrape_tbs(cutoff: datetime, max_pages: int = 10, article_cache: Optional[Dict[str, Dict[str, str]]] = None,
+               source_warnings: Optional[List[str]] = None) -> List[Dict[str, str]]:
     articles: List[Dict[str, str]] = []
     seen = set()
     page_url: Optional[str] = "https://www.tbsnews.net/latest"
@@ -618,7 +619,15 @@ def scrape_tbs(cutoff: datetime, max_pages: int = 10, article_cache: Optional[Di
         if not page_url:
             break
 
-        candidates = list(dict.fromkeys(tbs_latest_candidates(page_url, max_age_minutes=max_age_minutes)))
+        try:
+            candidates = list(dict.fromkeys(tbs_latest_candidates(page_url, max_age_minutes=max_age_minutes)))
+        except (requests.RequestException, ScrapeBlockedError) as exc:
+            if not articles:
+                raise
+            if source_warnings is not None:
+                source_warnings.append(str(exc))
+            print(f"Scrape warning: TBS listing: {exc}", file=sys.stderr)
+            break
         if not candidates:
             break
 
@@ -641,7 +650,14 @@ def scrape_tbs(cutoff: datetime, max_pages: int = 10, article_cache: Optional[Di
                     articles.append(cached)
                     continue
 
-            article = extract_tbs_article(link)
+            try:
+                article = extract_tbs_article(link)
+            except (requests.RequestException, ScrapeBlockedError, ValueError, TypeError) as exc:
+                status_code = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
+                if status_code not in (404, 410) and source_warnings is not None:
+                    source_warnings.append(str(exc))
+                print(f"Scrape warning: TBS article skipped: {link}: {exc}", file=sys.stderr)
+                continue
             if not article:
                 continue
             if article_cache is not None:
@@ -656,7 +672,13 @@ def scrape_tbs(cutoff: datetime, max_pages: int = 10, article_cache: Optional[Di
         if oldest_on_page is not None and oldest_on_page < cutoff:
             break
 
-        page_url = tbs_next_page(page_url)
+        try:
+            page_url = tbs_next_page(page_url)
+        except (requests.RequestException, ScrapeBlockedError) as exc:
+            if source_warnings is not None:
+                source_warnings.append(str(exc))
+            print(f"Scrape warning: TBS pagination: {exc}", file=sys.stderr)
+            break
 
     return articles
 
@@ -1190,7 +1212,11 @@ def scrape_sources(
             continue
 
         try:
-            source_articles = scraper(cutoff, article_cache=article_cache)
+            source_warnings: List[str] = []
+            if source_id == "tbs":
+                source_articles = scraper(cutoff, article_cache=article_cache, source_warnings=source_warnings)
+            else:
+                source_articles = scraper(cutoff, article_cache=article_cache)
         except Exception as exc:
             publisher = source.get("publisher", source_id)
             if source_status is not None:
@@ -1202,6 +1228,11 @@ def scrape_sources(
 
         if source_status is not None:
             source_status[str(source["publisher"])] = {"status": "ready" if source_articles else "empty", "count": len(source_articles)}
+            if source_warnings:
+                source_status[str(source["publisher"])].update(
+                    status="partial" if source_articles else "error",
+                    error=source_warnings[0], skipped_requests=len(source_warnings),
+                )
 
         for article in source_articles:
             link = article.get("Link")
