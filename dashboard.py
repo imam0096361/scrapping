@@ -13,13 +13,14 @@ from typing import Dict, List, Optional, Tuple
 import requests
 from flask import Flask, Response, jsonify, render_template_string, request
 
-from news_scraper import DHAKA, dhaka_now, publisher_order, scrape_sources
+from editorial_export import editorial_blueprint
+from news_scraper import DHAKA, SOURCE_REGISTRY, dhaka_now, publisher_order, scrape_sources
 
 
 REFRESH_SECONDS = int(os.getenv("REFRESH_SECONDS", str(10 * 60)))
 WINDOW_HOURS = float(os.getenv("WINDOW_HOURS", "5"))
 LIVE_HOURS = 1.0
-ARTICLE_CACHE_HOURS = float(os.getenv("ARTICLE_CACHE_HOURS", "24"))
+ARTICLE_CACHE_HOURS = max(168, float(os.getenv("ARTICLE_CACHE_HOURS", "168")))
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DATA_FILE = DATA_DIR / "latest_news.json"
 ENV_FILE = Path(__file__).resolve().parent / ".env"
@@ -964,6 +965,7 @@ def save_state() -> None:
                 "comparison": state.get("comparison", {}),
                 "actions": state.get("actions", {}),
                 "source_status": state.get("source_status", {}),
+                "removed": state.get("removed", {}),
             },
             file,
             ensure_ascii=False,
@@ -990,6 +992,7 @@ def load_state() -> None:
             publisher: info for publisher, info in payload.get("source_status", {}).items()
             if publisher in PUBLISHER_ORDER
         }
+        state["removed"] = payload.get("removed") or {}
         state["article_cache"] = prune_article_cache(payload.get("article_cache") or {article["Link"]: article for article in articles if article.get("Link")}, articles)
         state["embedding_cache"] = prune_embedding_cache(payload.get("embedding_cache", {}), articles)
         state["match_cache"] = prune_match_cache(payload.get("match_cache", {}))
@@ -1011,6 +1014,10 @@ def refresh_news() -> None:
         current_cache = dict(state.get("embedding_cache", {}))
         current_match_cache = dict(state.get("match_cache", {}))
         previous_articles = list(state["articles"])
+        previous_health = dict(state.get("source_status", {}))
+        previous_seen = {link: article.get("FirstSeenAt") for link, article in current_article_cache.items()}
+        removed = {link: stamp for link, stamp in state.get("removed", {}).items()
+                   if parse_time(stamp) >= dhaka_now() - timedelta(days=8)}
 
     try:
         cutoff = dhaka_now() - timedelta(hours=WINDOW_HOURS)
@@ -1024,12 +1031,20 @@ def refresh_news() -> None:
                 state["last_updated"] = dhaka_now().isoformat()
 
         fetched_articles = scrape_sources(cutoff, article_cache=current_article_cache, source_status=source_status,
-                                          on_source_complete=publish_source)
-        articles = dedupe_articles([
-            *current_article_cache.values(), *previous_articles, *fetched_articles
-        ])
+                                          on_source_complete=publish_source, removed=removed)
+        for article in fetched_articles:
+            removed.pop(article["Link"], None)
+        current_article_cache = {link: article for link, article in current_article_cache.items() if link not in removed}
+        articles = dedupe_articles([*current_article_cache.values(), *previous_articles, *fetched_articles])
+        articles = [article for article in articles if article["Link"] not in removed]
         fresh_articles = prune_articles(articles)
-        article_cache = update_article_cache(current_article_cache, fresh_articles)
+        observed = dhaka_now().isoformat()
+        observed_articles = [
+            {**article, "FirstSeenAt": previous_seen.get(article["Link"]) or observed,
+             "ObservedAt": observed}
+            for article in fetched_articles
+        ]
+        article_cache = update_article_cache(current_article_cache, observed_articles)
 
         try:
             comparison, embedding_cache, match_cache = build_comparison(fresh_articles, current_cache, current_match_cache)
@@ -1044,7 +1059,17 @@ def refresh_news() -> None:
         now = dhaka_now()
         with state_lock:
             state["articles"] = fresh_articles
+            for name, health in source_status.items():
+                prior = previous_health.get(name, {})
+                last = prior.get("observed_at")
+                healthy = health.get("status") in ("ready", "empty")
+                continuous = last and prior.get("status") in ("ready", "empty") and (
+                    now - parse_time(last)).total_seconds() < 3 * REFRESH_SECONDS
+                health["observed_at"] = observed if healthy else last
+                health["history_from"] = (prior.get("history_from") or observed) if healthy and continuous else (
+                    observed if healthy else None)
             state["source_status"] = source_status
+            state["removed"] = removed
             state["article_cache"] = article_cache
             state["embedding_cache"] = embedding_cache
             state["match_cache"] = match_cache
@@ -3125,6 +3150,37 @@ def analysis():
         "Daily Star centric analysis for spotting competitor stories that may need follow-up from your newsroom.",
         WINDOW_HOURS,
     )
+
+
+def editorial_snapshot() -> Dict:
+    with state_lock:
+        articles = list(prune_article_cache(state.get("article_cache", {})).values())
+        status = dict(state.get("source_status", {}))
+        matches = list((state.get("comparison") or {}).get("coverage_gaps", []))
+        removed = dict(state.get("removed", {}))
+        last_updated = state.get("last_updated")
+        interrupted = bool(state.get("error") or state.get("refreshing"))
+    monitored = []
+    ids = {}
+    for source in SOURCE_REGISTRY:
+        name, source_id = source["publisher"], source["id"]
+        ids[name] = source_id
+        health = status.get(name, {})
+        monitored.append({"id": source_id, "name": name, "status": health.get("status", "unknown"),
+                          "observed_at": health.get("observed_at"), "history_from": health.get("history_from")})
+    return {"version": 1, "observed_at": last_updated, "incomplete": interrupted, "sources": monitored, "deleted": removed,
+            "match_hints": [{"url": m["Link"], "ds_url": m["best_match_link"],
+                             "observed_at": last_updated} for m in matches
+                            if not interrupted and m.get("status") == "Covered" and m.get("Link") and m.get("best_match_link")],
+            "articles": [{"source_id": ids[a["Publisher"]], "url": a["Link"], "title": a["Headline"],
+                          "summary": a.get("Summary") or a.get("BodySnippet"), "category": a.get("Category"),
+                          "published_at": a["PublishedTime"], "updated_at": a.get("UpdatedTime"),
+                          "image_url": a.get("ImageUrl"), "byline": a.get("Byline"),
+                          "first_seen_at": a.get("FirstSeenAt"), "observed_at": a.get("ObservedAt")}
+                         for a in articles if a.get("Publisher") in ids and a.get("Link") and a.get("Headline")]}
+
+
+app.register_blueprint(editorial_blueprint(editorial_snapshot))
 
 
 @app.get("/api/news")

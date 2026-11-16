@@ -3,6 +3,7 @@ services:
     build: .
     restart: unless-stopped
     environment:
+      EDITORIAL_NEWS_READ_TOKEN: ${EDITORIAL_NEWS_READ_TOKEN:-}
       WINDOW_HOURS: "5"
       REFRESH_SECONDS: "600"
       DASHBOARD_BACKGROUND: "1"

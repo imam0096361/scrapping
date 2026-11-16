@@ -71,3 +71,8 @@ Scrapers are registry-based in [news_scraper.py](C:/Users/ihc/Documents/New proj
 ## Ubuntu Docker + Domain + SSL
 
 See `DEPLOY_UBUNTU_DOCKER.md`.
+
+
+### Editorial Intelligence Desk export
+
+Set EDITORIAL_NEWS_READ_TOKEN to a random value of at least 32 characters on the Flask app and supply the same value to the management worker. GET /api/internal/editorial/v1/news returns versioned cached records. It serves a seven-day overlap from the existing article cache, includes per-publisher collection health and returns confirmed article removals when the detail fetch reports HTTP 404 or 410. Recent browser feeds still use WINDOW_HOURS. The longer cache builds forward from available source history.
