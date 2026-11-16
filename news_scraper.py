@@ -394,10 +394,14 @@ def extract_daily_star_article(
     headline: str,
     fallback_published: datetime,
     cutoff: datetime,
+    removed: Optional[Dict[str, str]] = None,
 ) -> Optional[Dict[str, str]]:
     try:
         soup = BeautifulSoup(fetch_html(link), "html.parser")
-    except (requests.RequestException, ScrapeBlockedError):
+    except (requests.RequestException, ScrapeBlockedError) as exc:
+        if removed is not None and isinstance(exc, requests.HTTPError) and exc.response is not None:
+            if exc.response.status_code in (404, 410):
+                removed[link] = dhaka_now().isoformat()
         return None
 
     title = soup.select_one("h1")
@@ -419,6 +423,11 @@ def extract_daily_star_article(
             if category_text:
                 category = normalize_category(category_text)
 
+    modified = soup.select_one('meta[property="article:modified_time"]')
+    updated = parse_site_datetime(modified.get("content", "")) if modified else None
+    photo = soup.select_one('meta[property="og:image"]')
+    author = soup.select_one('meta[name="author"]')
+
     return {
         "Headline": headline,
         "Link": link,
@@ -426,12 +435,17 @@ def extract_daily_star_article(
         "Publisher": "The Daily Star",
         "PublicationTimeSource": "tds-absolute-v1",
         "Category": category,
+        "UpdatedTime": updated.isoformat() if updated else "",
+        "ImageUrl": urljoin(link, photo.get("content", "")) if photo and photo.get("content") else "",
+        "Byline": author.get("content", "") if author else "",
         "Summary": summary,
         "BodySnippet": snippet or summary,
     }
 
 
-def scrape_daily_star(cutoff: datetime, article_cache: Optional[Dict[str, Dict[str, str]]] = None) -> List[Dict[str, str]]:
+def scrape_daily_star(cutoff: datetime, article_cache: Optional[Dict[str, Dict[str, str]]] = None,
+                     source_warnings: Optional[List[str]] = None,
+                     removed: Optional[Dict[str, str]] = None) -> List[Dict[str, str]]:
     candidates: Dict[str, Tuple[str, datetime]] = {}
     seen = set()
     now = dhaka_now()
@@ -472,12 +486,13 @@ def scrape_daily_star(cutoff: datetime, article_cache: Optional[Dict[str, Dict[s
     if not successful_listings and listing_errors:
         raise listing_errors[-1]
 
+    if listing_errors and source_warnings is not None:
+        source_warnings.append("Some Daily Star listings were unavailable.")
     articles: List[Dict[str, str]] = []
     uncached_candidates = {}
     for link, (headline, published) in candidates.items():
         cached = cached_recent_article(link, cutoff, article_cache)
-        if cached and cached.get("PublicationTimeSource") == "tds-absolute-v1" and has_match_context(cached):
-            cached = {**cached, "PublishedTime": published.isoformat()}
+        if cached and cached.get("PublicationTimeSource") == "tds-absolute-v1" and has_match_context(cached) and cached["Headline"] == headline and "ImageUrl" in cached:
             articles.append(cached)
         else:
             uncached_candidates[link] = (headline, published)
@@ -502,7 +517,7 @@ def scrape_daily_star(cutoff: datetime, article_cache: Optional[Dict[str, Dict[s
         to_fetch = sorted(uncached_candidates.items(), key=lambda item: item[1][1], reverse=True)[:detail_limit]
         with ThreadPoolExecutor(max_workers=max(1, DAILY_STAR_WORKERS)) as executor:
             futures = {
-                executor.submit(extract_daily_star_article, link, headline, published, cutoff): link
+                executor.submit(extract_daily_star_article, link, headline, published, cutoff, removed): link
                 for link, (headline, published) in to_fetch
             }
             for future in as_completed(futures):
@@ -609,7 +624,7 @@ def extract_tbs_article(link: str) -> Optional[Dict[str, str]]:
 
 
 def scrape_tbs(cutoff: datetime, max_pages: int = 10, article_cache: Optional[Dict[str, Dict[str, str]]] = None,
-               source_warnings: Optional[List[str]] = None) -> List[Dict[str, str]]:
+               source_warnings: Optional[List[str]] = None, removed: Optional[Dict[str, str]] = None) -> List[Dict[str, str]]:
     articles: List[Dict[str, str]] = []
     seen = set()
     page_url: Optional[str] = "https://www.tbsnews.net/latest"
@@ -654,6 +669,8 @@ def scrape_tbs(cutoff: datetime, max_pages: int = 10, article_cache: Optional[Di
                 article = extract_tbs_article(link)
             except (requests.RequestException, ScrapeBlockedError, ValueError, TypeError) as exc:
                 status_code = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
+                if status_code in (404, 410) and removed is not None:
+                    removed[link] = dhaka_now().isoformat()
                 if status_code not in (404, 410) and source_warnings is not None:
                     source_warnings.append(str(exc))
                 print(f"Scrape warning: TBS article skipped: {link}: {exc}", file=sys.stderr)
@@ -1198,6 +1215,7 @@ def scrape_sources(
     article_cache: Optional[Dict[str, Dict[str, str]]] = None,
     source_status: Optional[Dict] = None,
     on_source_complete: Optional[Callable] = None,
+    removed: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, str]]:
     requested_ids = source_ids or ["daily_star", *[source_id for source_id in SOURCE_LOOKUP if source_id != "daily_star"]]
     articles: List[Dict[str, str]] = []
@@ -1213,8 +1231,8 @@ def scrape_sources(
 
         try:
             source_warnings: List[str] = []
-            if source_id == "tbs":
-                source_articles = scraper(cutoff, article_cache=article_cache, source_warnings=source_warnings)
+            if source_id in ("tbs", "daily_star"):
+                source_articles = scraper(cutoff, article_cache=article_cache, source_warnings=source_warnings, removed=removed)
             else:
                 source_articles = scraper(cutoff, article_cache=article_cache)
         except Exception as exc:

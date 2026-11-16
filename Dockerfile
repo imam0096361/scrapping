@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1
 COPY requirements.txt /app/requirements.txt
 RUN python -m pip install --no-cache-dir -r /app/requirements.txt
 
-COPY dashboard.py /app/dashboard.py
+COPY dashboard.py editorial_export.py /app/
 COPY news_scraper.py /app/news_scraper.py
 COPY README.md /app/README.md
 
